@@ -37,7 +37,7 @@ if ($existingValue -eq $null) {
     # Set the registry value
     New-ItemProperty -Path $subKeyPath -Name $registryValueName -Value $todayDate -PropertyType String -Force
     
-	# Suppress RMM alerts, since we just started the grace period
+    # Suppress RMM alerts, since we just started the grace period
     Write-Host "Grace period just began! Supressing RMM Alerts"
 	$throwRMMAlerts = $false
 } 
@@ -72,15 +72,18 @@ try {
     $heartbeatURL = "https://push.nodeping.com/v1?id=$checkID&checktoken=$token"
     Write-Host "Using URL $heartbeatURL"
     $taskAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-Command `"Invoke-WebRequest -URI `'$heartbeatURL`' -Method POST -UseBasicParsing`""
-    $taskTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5)    
+    $taskTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 2) 
+    $taskSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries   
     # $taskName = # we already set the $taskName earlier
     $description = "Sends uptime check to NodePing"
     Register-ScheduledTask `
         -TaskName $taskName `
         -Action $taskAction `
         -Trigger $taskTrigger `
+        -Settings $taskSettings `
         -Description $description `
-        -User "System"
+        -User "System" `
+        -ErrorAction Stop
 }
 
 catch {
@@ -90,5 +93,8 @@ catch {
 	Write-Host "Failed to create scheduled task."
     exit 1 	
 }
+
+# Run the scheduled task manually once, to start the check passing in Nodeping
+Start-ScheduledTask $taskName
 
 Write-Host "Successfully created NodePing scheduled task."
