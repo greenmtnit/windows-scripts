@@ -1,11 +1,26 @@
 Import-Module $env:SyncroModule
 
-# CHECK FOR EXISTING
-# Check if the scheduled task already exists and if so, exit.
+# SYNCRO VARIABLES
+# $token    - NodePing check token
+# $checkID  - NodePing check ID
+# $Recreate - "true" or "false" (default "false"). "true" = delete and recreate an EXISTING task.
+#             If no task exists, "true" does nothing.
+
 $taskName = "NodePing Heartbeat Monitor"
+
+# RECREATE PARAMETER
+# Syncro passes strings, so treat anything other than "true" as false
+$doRecreate = ("$Recreate".Trim().ToLower() -eq 'true')
+
+# CHECK FOR EXISTING
 $taskExists = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
 
-if ($taskExists) {
+if ($doRecreate -and -not $taskExists) {
+    Write-Host "Recreate requested, but no scheduled task named '$taskName' exists. Nothing to do. Exiting script."
+    exit
+}
+
+if ($taskExists -and -not $doRecreate) {
     Write-Host "Scheduled task '$taskName' already exists. Exiting script."
     exit
 }
@@ -35,11 +50,11 @@ if ($existingValue -eq $null) {
     $todayDate = Get-Date -Format "yyyy-MM-dd"
 
     # Set the registry value
-    New-ItemProperty -Path $subKeyPath -Name $registryValueName -Value $todayDate -PropertyType String -Force
+    New-ItemProperty -Path $subKeyPath -Name $registryValueName -Value $todayDate -PropertyType String -Force | Out-Null
     
     # Suppress RMM alerts, since we just started the grace period
     Write-Host "Grace period just began! Supressing RMM Alerts"
-	$throwRMMAlerts = $false
+    $throwRMMAlerts = $false
 } 
 
 else { 
@@ -59,6 +74,7 @@ else {
 }
 
 # CHECK VARS
+# (Checked BEFORE deleting anything, so a bad Recreate run never leaves the machine with no task)
 if ([string]::IsNullOrWhiteSpace($token) -or [string]::IsNullOrWhiteSpace($checkID)) {
     if ($throwRMMAlerts) {
         Rmm-Alert -Category 'NodePing Script Issue' -Body 'Token or checkID is blank or null.'
@@ -67,15 +83,39 @@ if ([string]::IsNullOrWhiteSpace($token) -or [string]::IsNullOrWhiteSpace($check
     exit 1 	
 }
 
+# HEARTBEAT INTERVAL
+# Hyper-V VMs push every 2 minutes; everything else (hosts, physical servers) every 1 minute.
+# The NodePing check interval must match: 2 min for VMs, 1 min for everything else.
+$cs = Get-CimInstance -ClassName Win32_ComputerSystem
+$isHyperVVM = ($cs.Manufacturer -match 'Microsoft') -and ($cs.Model -match 'Virtual Machine')
+
+if ($isHyperVVM) { $intervalMinutes = 2 } else { $intervalMinutes = 1 }
+Write-Host "Detected: $($cs.Manufacturer) / $($cs.Model). Hyper-V VM: $isHyperVVM. Heartbeat every $intervalMinutes minute(s)."
+
+# DELETE EXISTING TASK (Recreate only)
+if ($doRecreate -and $taskExists) {
+    try {
+        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction Stop
+        Write-Host "Deleted existing scheduled task '$taskName' for recreation."
+    }
+    catch {
+        if ($throwRMMAlerts) {
+            Rmm-Alert -Category 'NodePing Script Issue' -Body "Failed to delete existing scheduled task for recreation: $($_.Exception.Message)"
+        }
+        Write-Host "Failed to delete existing scheduled task. Exiting script."
+        exit 1
+    }
+}
+
 # CREATE SCHEDULED TASK
 try {
     $heartbeatURL = "https://push.nodeping.com/v1?id=$checkID&checktoken=$token"
     Write-Host "Using URL $heartbeatURL"
-    $taskAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-Command `"Invoke-WebRequest -URI `'$heartbeatURL`' -Method POST -UseBasicParsing`""
-    $taskTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 2) 
-    $taskSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries   
-    # $taskName = # we already set the $taskName earlier
-    $description = "Sends uptime check to NodePing"
+    # -TimeoutSec 20 makes the request give up before the 30-second task limit kills it
+    $taskAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -NonInteractive -Command `"Invoke-WebRequest -URI `'$heartbeatURL`' -Method POST -UseBasicParsing -TimeoutSec 20`""
+    $taskTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes $intervalMinutes)
+    $taskSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 30) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    $description = "Sends uptime check to NodePing every $intervalMinutes minute(s)"
     Register-ScheduledTask `
         -TaskName $taskName `
         -Action $taskAction `
@@ -83,12 +123,13 @@ try {
         -Settings $taskSettings `
         -Description $description `
         -User "System" `
-        -ErrorAction Stop
+        -ErrorAction Stop | Out-Null
 }
 
 catch {
-    if ($throwRMMAlerts) {
-        Rmm-Alert -Category 'NodePing Script Issue' -Body 'Failed to create scheduled task.'
+    # If we just deleted a working task, always alert - the machine now has no heartbeat
+    if ($throwRMMAlerts -or $doRecreate) {
+        Rmm-Alert -Category 'NodePing Script Issue' -Body "Failed to create scheduled task: $($_.Exception.Message)"
     }
 	Write-Host "Failed to create scheduled task."
     exit 1 	
@@ -97,4 +138,9 @@ catch {
 # Run the scheduled task manually once, to start the check passing in Nodeping
 Start-ScheduledTask $taskName
 
-Write-Host "Successfully created NodePing scheduled task."
+if ($doRecreate) {
+    Write-Host "Successfully recreated NodePing scheduled task (every $intervalMinutes min, 30-second limit)."
+}
+else {
+    Write-Host "Successfully created NodePing scheduled task (every $intervalMinutes min, 30-second limit)."
+}
