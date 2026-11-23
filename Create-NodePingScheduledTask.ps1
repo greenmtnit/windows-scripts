@@ -112,7 +112,7 @@ try {
     $heartbeatURL = "https://push.nodeping.com/v1?id=$checkID&checktoken=$token"
     Write-Host "Using URL $heartbeatURL"
     # -TimeoutSec 20 makes the request give up before the 30-second task limit kills it
-    $taskAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -NonInteractive -Command `"Invoke-WebRequest -URI `'$heartbeatURL`' -Method POST -UseBasicParsing -TimeoutSec 20`""
+    $taskAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -NonInteractive -Command `"[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -URI `'$heartbeatURL`' -Method POST -UseBasicParsing -TimeoutSec 20`""
     $taskTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes $intervalMinutes)
     $taskSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 30) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     $description = "Sends uptime check to NodePing every $intervalMinutes minute(s)"
