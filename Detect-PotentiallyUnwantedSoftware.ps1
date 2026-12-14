@@ -179,6 +179,7 @@ $ApplicationList = @(
     "Norton*"
     "O&O Syspectr*"
     "OneLaunch*"
+    "Open Approach*"
     "OpenNX*"
     "Optitune*"
     "Paessler PRTG*"
