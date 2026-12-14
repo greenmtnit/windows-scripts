@@ -33,7 +33,6 @@ catch {
 $VDarray = convertfrom-csv $OmOutput -Delimiter ","
 
 foreach ($VirtualDisk in $VDarray | where-object { $_.'> ID' -in 0..1000 }) {
-  #Write-Host "Virtual disk name: $($VirtualDisk.name). State: $($VirtualDisk.State). Status: $($VirtualDisk.Status)."
   Write-Host "$($VirtualDisk.Name) / $($VirtualDisk.'Device Name') has status $($VirtualDisk.Status) / $($VirtualDisk.State)"
   if ($($virtualdisk.State) -eq "Ready" -or $($virtualdisk.Status) -eq "Ok") {
     Write-Host "No issues found."
@@ -46,8 +45,8 @@ foreach ($VirtualDisk in $VDarray | where-object { $_.'> ID' -in 0..1000 }) {
 
 if ($RAIDStatus) {
   Rmm-Alert -Category 'RAID' -Body 'Potential RAID failure! Please investigate ASAP.'
-  if ($CreateTicket -eq "Yes") {
-    Create-Syncro-Ticket -Subject "Potential RAID failure" -IssueType "RAID" -Status "New"
-  }
+}
+else {
+  Close-Rmm-Alert -Category "RAID"
 }
 
