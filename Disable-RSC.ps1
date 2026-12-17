@@ -10,7 +10,7 @@
 
 # Check if VM host
 if (!(Get-Command "Get-VMSwitch" -ErrorAction SilentlyContinue)) {
-  Write-Host "VMSwitch cmdlets not found. Is this a Hyper-V host? EXITING"
+  Write-Host "VMSwitch cmdlets not found. This may not be a Hyper-V host. EXITING"
   exit 0
 }
 

@@ -12,6 +12,20 @@
 
 Import-Module $env:SyncroModule
 
+function Test-IsServer {
+    try {
+        (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).ProductType -ne 1
+    }
+    catch {
+        throw "Unable to determine OS type: $_"
+    }
+}
+# Only run on servers
+if (-not (Test-IsServer)) {
+    Write-Host "This script only runs on servers. Exiting."
+    exit 0
+}
+
 # First check if server is a domain member
 if (-not (Get-CimInstance -Class Win32_ComputerSystem).PartOfDomain) {
     Write-Host "This server is not a member of a domain. Exiting"
