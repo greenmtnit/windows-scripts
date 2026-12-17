@@ -102,7 +102,7 @@ function Set-HKCUAllUsersRegistryValue {
             $BackupFile = Join-Path $BackupPath "$($Username)_$(Get-Date -Format 'yyyyMMdd_HHmmss').regbak"
             Write-Verbose "Backing up $RootPath to $BackupFile"
             # Use full path for REG.EXE export
-            reg export $RootPath $BackupFile /y | Out-Null 2>&1
+            reg export $RootPath $BackupFile /y 2>&1 | Out-Null
         }
     }
     
@@ -112,6 +112,22 @@ function Set-HKCUAllUsersRegistryValue {
             Write-Verbose "Backing up NTUSER.DAT for $Username to $BackupFile"
             Copy-Item -Path $UserHivePath -Destination $BackupFile -Force
         }
+    }
+
+    function Unload-Hive ($HivePath, $Username) {
+        # PowerShell can keep a handle open on the hive briefly, so retry the unload a few times.
+        # A hive left loaded can give the user a temporary profile at next sign-in (until reboot).
+        for ($i = 1; $i -le 5; $i++) {
+            [gc]::Collect()
+            [gc]::WaitForPendingFinalizers()
+            reg unload $HivePath 2>&1 | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                Write-Verbose "Unloaded $HivePath for $Username"
+                return
+            }
+            Start-Sleep -Seconds 2
+        }
+        Write-Warning "Failed to unload $HivePath for $Username. Reboot before this user signs in to avoid a temporary profile."
     }
 
     function Set-RegistryValueForHive($RootPath, $Username) {
@@ -142,8 +158,16 @@ function Set-HKCUAllUsersRegistryValue {
         foreach ($User in $ProfileList) {
             $HiveWasLoaded = $true
             if ($User.SID -notin $LoadedHives) {
+                if (-not (Test-Path $User.HivePath)) {
+                    Write-Warning "No NTUSER.DAT found for $($User.Username), skipping."
+                    continue
+                }
                 Write-Verbose "Loading hive for $($User.Username)"
-                reg load "HKU\$($User.SID)" $User.HivePath | Out-Null
+                reg load "HKU\$($User.SID)" $User.HivePath 2>&1 | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Warning "Could not load hive for $($User.Username) (profile may be locked or corrupt), skipping."
+                    continue
+                }
                 $HiveWasLoaded = $false
             }
 
@@ -151,8 +175,7 @@ function Set-HKCUAllUsersRegistryValue {
             Set-RegistryValueForHive "Registry::HKEY_USERS\$($User.SID)" $User.Username
 
             if (-not $HiveWasLoaded) {
-                [gc]::Collect()
-                reg unload "HKU\$($User.SID)" | Out-Null
+                Unload-Hive "HKU\$($User.SID)" $User.Username
             }
         }
     }
@@ -165,7 +188,11 @@ function Set-HKCUAllUsersRegistryValue {
         $TempHive = "HKLM\TempDefaultUser"
         $NTUserDat = "C:\Users\Default\NTUSER.DAT"
 
-        reg load $TempHive $NTUserDat | Out-Null
+        reg load $TempHive $NTUserDat 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Could not load Default user hive, skipping future users."
+            return
+        }
 
         $DefaultRegPath = "Registry::HKEY_LOCAL_MACHINE\TempDefaultUser\$SubKeyPath"
         if (-not (Test-Path $DefaultRegPath)) { New-Item -Path $DefaultRegPath -Force | Out-Null }
@@ -173,9 +200,7 @@ function Set-HKCUAllUsersRegistryValue {
         Backup-Hive "HKLM\TempDefaultUser" "DefaultUser"
         Set-RegistryValueForHive "Registry::HKEY_LOCAL_MACHINE\TempDefaultUser" "DefaultUser"
 
-        [gc]::Collect()
-        [gc]::WaitForPendingFinalizers()
-        reg unload $TempHive | Out-Null
+        Unload-Hive $TempHive "DefaultUser"
     }
 
     Write-Verbose "Completed registry modifications."
