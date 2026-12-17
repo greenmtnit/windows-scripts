@@ -1,23 +1,83 @@
 <#
 # ===========================================
+#  Set-DesktopBackgroundAndLockScreen.ps1
+# ===========================================
+Sets a client-branded desktop background and lock screen image.
+
+What it does:
+    - Downloads the client's image from our Wasabi bucket 'client-backgrounds' (using rclone)
+      to C:\Users\Public\Pictures\background.png. An existing file there is renamed to a .bak first.
+    - Lock screen: sets the image for ALL users via HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\PersonalizationCSP.
+      Users can't change it.
+    - New users (haven't signed in yet): adds a RunOnce entry to the Default user hive that runs
+      C:\Program Files\Green Mountain IT Solutions\Scripts\Set-DesktopBackground.ps1 at first sign-in.
+    - Existing users (optional, $ChangeExistingUsers): loops through each user profile's registry hive and sets
+      the wallpaper values, then uses the RunAsUser module to apply it right away for the signed-in user.
+
+By default, only runs on Windows installs less than 14 days old (see $DateCheck and $ThresholdDays).
+Uses the ORIGINAL install date (checks the "Source OS" registry keys left by in-place upgrades),
+so a machine that recently got a feature update doesn't look like a new install.
+
+Downloads and installs (if not already present) to C:\Program Files\Green Mountain IT Solutions\RMM\Tools:
+    - rclone (from downloads.rclone.org)
+    - RunAsUser PowerShell module (from GitHub), copied to C:\Program Files\WindowsPowerShell\Modules
+
+# ===========================================
 #  How to Add Client Image Files (GMITS)
-# ===========================================    
+# ===========================================
 - Create desktop background file:
     - PNG file
-    - 1920 x 1080 or another 16:9 ratio reccomended
+    - 1920 x 1080 or another 16:9 ratio recommended
     - If the file is bigger than a few MB, compress the file: compresspng.com
-    - Name file [client_name].png, e.g. evalco.PNG
+    - Name file [client_name].png, e.g. evalco.png
 - Upload to our Wasabi bucket 'client-backgrounds'
 - Add the filename to the Syncro Customer Custom Field called 'BackgroundImageFile', e.g. evalco.png
 
+# ===========================================
+#  SYNCRO SETUP
+# ===========================================
+This script is intended to be run from the SyncroMSP environment, as SYSTEM.
+Set the following Syncro script variables:
+    $BackgroundImageFile
+        Syncro customer custom field 'BackgroundImageFile'. Filename of the image in the Wasabi bucket.
+        The script exits if this is not set.
+
+    $s3AccessKey / $s3SecretKey
+        Wasabi access keys for the 'client-backgrounds' bucket.
+
+    $DateCheck
+        Script runtime dropdown, strings "true" or "false".
+        If true, only runs on installs less than $ThresholdDays old.
+        If false, skips the date check and runs on all machines.
+
+    $ThresholdDays
+        Script runtime variable, number of days (default 14).
+        Installs younger than this are considered new by $DateCheck.
+
+    $Verbose
+        Script runtime dropdown, strings "true" or "false".
+        If true, writes detailed progress messages.
+
+    $ChangeExistingUsers
+        Script runtime dropdown, strings "true" or "false".
+        If true, also changes the desktop background for users who have already signed in to the machine.
+        If false, only new users (and the lock screen) are affected.
+
+# ===========================================
+#  How to Revert
+# ===========================================
+- Lock screen: delete the key HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\PersonalizationCSP
+- New users: remove the "FirstLogonDesktopBackground" value from
+  Software\Microsoft\Windows\CurrentVersion\RunOnce in the Default user hive (C:\Users\Default\NTUSER.DAT),
+  and delete C:\Program Files\Green Mountain IT Solutions\Scripts\Set-DesktopBackground.ps1
+- Existing users: each user's previous WallpaperStyle, TileWallpaper, and Wallpaper values are saved to
+  C:\Program Files\Green Mountain IT Solutions\Scripts\personalization_settings_backup_[SID].txt
+- Image: C:\Users\Public\Pictures\background.png (previous image, if any, saved alongside it as .bak)
+
 # ==================================
-# TODO - Sloppy Notes
+# TODO
 # ==================================
  - Add better documentation in script itself
- - Note how to revert the script (remove reg keys, remove RunOnce, etc)
- - Explain date check and other vars
- - Add Syncro documentaiton
- - Document methods: looping, ntuser default, RunOnce script for users
 #>
 
 # ==================================
@@ -39,6 +99,26 @@ function Write-Error {
     )
 
     Write-Host $Message -ForegroundColor Red -BackgroundColor Yellow
+}
+
+# Unloads a registry hive safely. PowerShell can keep a handle open on the hive briefly, so retry a few times.
+# A hive left loaded can give the user a temporary profile at next sign-in (until reboot).
+function Unload-Hive {
+    param (
+        [string]$HivePath,
+        [string]$Username
+    )
+    for ($i = 1; $i -le 5; $i++) {
+        [gc]::Collect()
+        [gc]::WaitForPendingFinalizers()
+        reg unload $HivePath 2>&1 | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            Write-VerboseMessage "Unloaded $HivePath for $Username"
+            return
+        }
+        Start-Sleep -Seconds 2
+    }
+    Write-Error "WARNING: Failed to unload $HivePath for $Username. Reboot before this user signs in to avoid a temporary profile."
 }
 
 # Used to handle SyncroMSP's scripting variables, which are strings, not true Booleans
@@ -107,8 +187,17 @@ if (! $DateCheck) { # Skip date check
 }
 
 else {
-    # Check for date
-    $installDate = (Get-CimInstance Win32_OperatingSystem).InstallDate    
+    # Find the ORIGINAL Windows install date.
+    # Full in-place upgrades (e.g. 23H2 -> 24H2, Windows 10 -> 11, repair installs) reset InstallDate,
+    # but each one saves the previous install's details under HKLM\SYSTEM\Setup\Source OS (Updated on ...).
+    # The oldest InstallDate across the current install and those keys is the original install date.
+    $dates = @((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').InstallDate)
+    $dates += Get-ChildItem 'HKLM:\SYSTEM\Setup' -ErrorAction SilentlyContinue |
+        Where-Object { $_.PSChildName -like 'Source OS*' } |
+        ForEach-Object { (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).InstallDate } |
+        Where-Object { $_ }
+    $installDate = [DateTimeOffset]::FromUnixTimeSeconds(($dates | Measure-Object -Minimum).Minimum).LocalDateTime
+    Write-VerboseMessage "Original Windows install date: $installDate"
     
     #Define default ThresholdDays
     if (! $ThresholdDays) {
@@ -170,7 +259,7 @@ else {
         $ProgressPreference = "SilentlyContinue"
         Write-VerboseMessage -Message "Downloading rclone"
         Write-VerboseMessage -Message "Downloading to $rcloneDownloadPath"
-        Invoke-WebRequest -Uri $rcloneURL -OutFile $rcloneDownloadPath
+        Invoke-WebRequest -Uri $rcloneURL -OutFile $rcloneDownloadPath -UseBasicParsing
     } else {
         Write-VerboseMessage "Found $rcloneDownloadPath already exists; skipping download"
     }
@@ -199,7 +288,7 @@ else {
     if (-not (Test-Path $moduleDownloadPath)) {
         $ProgressPreference = "SilentlyContinue"
         Write-VerboseMessage -Message "Downloading to $moduleDownloadPath"
-        Invoke-WebRequest -Uri $moduleURL -OutFile $moduleDownloadPath
+        Invoke-WebRequest -Uri $moduleURL -OutFile $moduleDownloadPath -UseBasicParsing
     }
     else {
         Write-VerboseMessage "Found $moduleDownloadPath already exists; skipping download"
@@ -228,6 +317,7 @@ Import-Module -Name "RunAsUser"
 $imagePath = "$env:Public\Pictures\background.png"
 
 # Rename file if already exists
+$backupPath = $null
 if (Get-Item $imagePath -ErrorAction SilentlyContinue) {
     $timeStamp = Get-Date -Format yyyyMMdd_HHmmss
     $backupPath = "${imagePath}_${timeStamp}.bak"
@@ -252,6 +342,16 @@ $rcloneArgs = @(
 # Execute the rclone command
 Write-VerboseMessage "Executing command: $rclone $rcloneArgs"
 & $rclone $rcloneArgs
+
+# Make sure the download worked before changing any settings
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path $imagePath)) {
+    Write-Error "rclone failed to download $BackgroundImageFile (exit code $LASTEXITCODE). Exiting without changing any settings."
+    if ($backupPath -and (Test-Path $backupPath)) {
+        Move-Item -Path $backupPath -Destination $imagePath -Force
+        Write-VerboseMessage "Restored previous image from $backupPath"
+    }
+    exit 1
+}
 
 
 # ==================================================================
@@ -311,7 +411,11 @@ $tempKeyName = "HKLM\TempDefaultUser"
 # Define a temporary key name for loading the hive
 
 # Load the hive
-reg load $tempKeyName $ntuserDatPath
+reg load $tempKeyName $ntuserDatPath 2>&1 | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "WARNING: Could not load Default user hive. New users will NOT get the desktop background."
+}
+else {
 # Define the registry path
 $regPath = "HKLM:\TempDefaultUser\Software\Microsoft\Windows\CurrentVersion\RunOnce"
 
@@ -327,9 +431,8 @@ $runOnceCommand = "powershell.exe -ExecutionPolicy Bypass -File `"$scriptPath`""
 New-ItemProperty -Path $regPath -Name "FirstLogonDesktopBackground" -Value $runOnceCommand -PropertyType String -Force | Out-Null
 
 # Unload keys
-[gc]::Collect()
-[gc]::WaitForPendingFinalizers()
-reg unload $tempKeyName
+Unload-Hive -HivePath $tempKeyName -Username "DefaultUser"
+} # End of Default hive load check
 
 
 # =======================================================================
@@ -362,15 +465,23 @@ if ($ChangeExistingUsers) {
         Select-Object @{Name="SID"; Expression={ $_.PSChildName }}
 
     # Get all users that are not currently logged in
-    $UnloadedHives = Compare-Object -ReferenceObject $ProfileList.SID -DifferenceObject $LoadedHives.SID |
-        Select-Object @{Name="SID"; Expression={ $_.InputObject }}, UserHive, Username
+    # (Works even when no users are signed in and $LoadedHives is empty)
+    $UnloadedHives = $ProfileList | Where-Object { $_.SID -notin $LoadedHives.SID }
 
     # Loop through each profile on the machine and set their reg keys for desktop background
     foreach ($Item in $ProfileList) {
         # Load User ntuser.dat if it's not already loaded
         Write-Verbose "Loading $Item.SID"
         if ($Item.SID -in $UnloadedHives.SID) {
-            reg load HKU\$($Item.SID) $($Item.UserHive) | Out-Null
+            if (-not (Test-Path $Item.UserHive)) {
+                Write-Error "WARNING: No ntuser.dat found for $($Item.Username), skipping."
+                continue
+            }
+            reg load HKU\$($Item.SID) $($Item.UserHive) 2>&1 | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                Write-Error "WARNING: Could not load hive for $($Item.Username) (profile may be locked or corrupt), skipping."
+                continue
+            }
         }
         $regPath = "Registry::HKEY_USERS\$($Item.SID)\Control Panel\Desktop"
 
@@ -403,8 +514,7 @@ if ($ChangeExistingUsers) {
         # Unload ntuser.dat        
         if ($Item.SID -in $UnloadedHives.SID) {
             # Garbage collection and closing of ntuser.dat
-            [gc]::Collect()
-            reg unload HKU\$($Item.SID) | Out-Null
+            Unload-Hive -HivePath "HKU\$($Item.SID)" -Username $Item.Username
         }
     }
 
@@ -435,8 +545,13 @@ if ($ChangeExistingUsers) {
         [Win32.Wallpaper]::SetWallpaper($blockImagePath)
     } # End of $ScriptBlock
 
-    # Execute the scriptblock and pass the $imagePath variable
-    Invoke-AsCurrentUser -ScriptBlock $scriptblock
+    # Execute the scriptblock and pass the $imagePath variable (only if a user is signed in)
+    if (Get-CimInstance Win32_Process -Filter "Name = 'explorer.exe'") {
+        Invoke-AsCurrentUser -ScriptBlock $scriptblock
+    }
+    else {
+        Write-VerboseMessage "No user signed in; skipping immediate desktop background change."
+    }
 }
 
 
